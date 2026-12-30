@@ -36,6 +36,8 @@ WATCHED_EVENTS = (
     "health_status: healthy",
 )
 MAX_QUEUE_SIZE = 100
+# Time to receive the retained messages before stale containers are removed
+STALE_CLEANUP_DELAY = 10  # s
 DOCKER_EVENTS_CMD = [
     "docker",
     "events",

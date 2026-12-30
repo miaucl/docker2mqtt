@@ -46,6 +46,7 @@ from .const import (
     MQTT_QOS_DEFAULT,
     MQTT_TIMEOUT_DEFAULT,
     MQTT_TOPIC_PREFIX_DEFAULT,
+    STALE_CLEANUP_DELAY,
     STATS_RECORD_SECONDS_DEFAULT,
     STATS_REGISTRATION_ENTRIES,
     WATCHED_EVENTS,
@@ -143,6 +144,8 @@ class Docker2Mqtt:
     known_stat_containers: dict[str, ContainerStatsRef] = {}
     last_stat_containers: dict[str, ContainerStats | dict[str, Any]] = {}
     pending_destroy_operations: dict[str, float] = {}
+    retained_topics: dict[str, str]
+    stale_cleanup_at: float | None = None
 
     mqtt: paho.mqtt.client.Client
 
@@ -177,6 +180,7 @@ class Docker2Mqtt:
         self.cfg = cfg
         self.do_not_exit = do_not_exit
         self.first_connection_event = Event()
+        self.retained_topics = {}
 
         self.homeassistant_discovery_binary_sensor_topic = f"{cfg['homeassistant_prefix']}/binary_sensor/{cfg['mqtt_topic_prefix']}/{cfg['docker2mqtt_hostname']}_{{}}/config"
         self.homeassistant_discovery_sensor_topic = f"{cfg['homeassistant_prefix']}/sensor/{cfg['mqtt_topic_prefix']}/{cfg['docker2mqtt_hostname']}_{{}}/config"
@@ -229,6 +233,7 @@ class Docker2Mqtt:
             )
             self.mqtt.reconnect_delay_set(min_delay=1, max_delay=300)
             self.mqtt.on_connect = self._on_connect
+            self.mqtt.on_message = self._on_message
             self.mqtt.on_connect_fail = self._on_connect_fail
             self.mqtt.on_disconnect = self._on_disconnect
             self.mqtt.connect_async(
@@ -361,9 +366,117 @@ class Docker2Mqtt:
                             container["health"] = health
                         self._register_container(container)
 
+            self._subscribe_retained_topics()
             self.first_connection_event.set()
         else:
             main_logger.error("Connection refused : %s", reason_code.getName())
+
+    def _retained_topic_filters(self) -> list[str]:
+        """Get the topic filters matching everything published per container.
+
+        Returns
+        -------
+        list[str]
+            The topic filters
+
+        """
+        topics = [self.events_topic.format("+"), self.stats_topic.format("+")]
+        if "homeassistant" in self.cfg.get("discovery", []):
+            topics += [
+                f"{self.cfg['homeassistant_prefix']}/{platform}/{self.cfg['mqtt_topic_prefix']}/+/config"
+                for platform in ("binary_sensor", "sensor")
+            ]
+        return topics
+
+    def _subscribe_retained_topics(self) -> None:
+        """Collect the retained messages to find containers which no longer exist."""
+        self.stale_cleanup_at = time() + STALE_CLEANUP_DELAY
+        for topic in self._retained_topic_filters():
+            self.mqtt.subscribe(topic, qos=self.cfg["mqtt_qos"])
+
+    def _on_message(self, _client: Any, _userdata: Any, message: Any) -> None:
+        """Remember a retained message.
+
+        Parameters
+        ----------
+        _client
+            The client id (unused)
+        _userdata
+            The userdata (unused)
+        message
+            The received message
+
+        """
+        if message.retain and message.payload:
+            self.retained_topics[message.topic] = message.payload.decode(
+                "utf-8", errors="replace"
+            )
+
+    def _topic_owner(self, topic: str, payload: str) -> str | None:
+        """Get the container a retained message of this host belongs to.
+
+        Parameters
+        ----------
+        topic
+            The topic of the message
+        payload
+            The payload of the message
+
+        Returns
+        -------
+        str | None
+            The container name, None if the message is not about a container of this host
+
+        """
+        if topic.endswith("/config"):
+            # The topic cannot be split reliably into host and container, the state topic can
+            try:
+                topic = json.loads(payload)["state_topic"]
+            except (ValueError, KeyError, TypeError):
+                return None
+        prefix = f"{self.cfg['mqtt_topic_prefix']}/{self.cfg['docker2mqtt_hostname']}/"
+        if not topic.startswith(prefix):
+            return None
+        container, _, kind = topic.removeprefix(prefix).partition("/")
+        return container if kind in ("events", "stats") else None
+
+    def _remove_stale_containers(self) -> None:
+        """Remove retained topics of containers which vanished while not running.
+
+        Raises
+        ------
+        Docker2MqttConnectionError
+            If the mqtt client could not send the data
+
+        """
+        if self.stale_cleanup_at is None or time() < self.stale_cleanup_at:
+            return
+        self.stale_cleanup_at = None
+
+        for topic_filter in self._retained_topic_filters():
+            self.mqtt.unsubscribe(topic_filter)
+        retained_topics = self.retained_topics.copy()
+        self.retained_topics.clear()
+
+        docker_ps = subprocess.run(
+            DOCKER_PS_CMD, capture_output=True, text=True, check=False
+        )
+        if docker_ps.returncode != 0:
+            main_logger.warning("Cannot list containers, keeping all retained topics")
+            return
+        existing = {json.loads(line)["Names"] for line in docker_ps.stdout.splitlines()}
+        # Destroyed containers are removed after their TTL, not here
+        existing.update(self.pending_destroy_operations)
+
+        for topic, payload in retained_topics.items():
+            container = self._topic_owner(topic, payload)
+            if container is None:
+                continue
+            if container in existing and self._filter_container(container):
+                continue
+            main_logger.info("Removing stale topic %s", topic)
+            self.known_event_containers.pop(container, None)
+            self._mqtt_send(topic, "", retain=True)
 
     def _on_connect_fail(self, _client: Any, _userdata: Any) -> None:
         """Handle the connection failure.
@@ -450,6 +563,8 @@ class Docker2Mqtt:
         """
 
         self._remove_destroyed_containers()
+
+        self._remove_stale_containers()
 
         self._handle_events_queue()
 
@@ -875,13 +990,14 @@ class Docker2Mqtt:
 
         """
         # Events
-        self._mqtt_send(
-            self.homeassistant_discovery_binary_sensor_topic.format(
-                INVALID_HA_TOPIC_CHARS.sub("_", f"{container}_events")
-            ),
-            "",
-            retain=True,
-        )
+        for _, field, _, _, _ in EVENTS_REGISTRATION_ENTRIES:
+            self._mqtt_send(
+                self.homeassistant_discovery_binary_sensor_topic.format(
+                    INVALID_HA_TOPIC_CHARS.sub("_", f"{container}_{field}_events")
+                ),
+                "",
+                retain=True,
+            )
         self._mqtt_send(
             self.events_topic.format(container),
             "",
@@ -1049,6 +1165,7 @@ class Docker2Mqtt:
                     main_logger.info("Removing container %s from MQTT.", container)
                     self._unregister_container(container)
                     del self.pending_destroy_operations[container]
+                    self.known_event_containers.pop(container, None)
         except Exception as e:
             raise Docker2MqttEventsException(
                 "Could not remove destroyed containers"
