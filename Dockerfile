@@ -1,4 +1,4 @@
-FROM python:3.12-slim-trixie
+FROM python:3.14-slim-trixie
 ENV LC_ALL=C.UTF-8
 ENV LANG=C.UTF-8
 
