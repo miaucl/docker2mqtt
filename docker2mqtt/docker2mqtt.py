@@ -432,7 +432,7 @@ class Docker2Mqtt:
             # The topic cannot be split reliably into host and container, the state topic can
             try:
                 topic = json.loads(payload)["state_topic"]
-            except (ValueError, KeyError, TypeError):
+            except ValueError, KeyError, TypeError:
                 return None
         prefix = f"{self.cfg['mqtt_topic_prefix']}/{self.cfg['docker2mqtt_hostname']}/"
         if not topic.startswith(prefix):
