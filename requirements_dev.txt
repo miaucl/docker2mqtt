@@ -2,7 +2,7 @@ paho-mqtt
 mypy
 pydantic
 pre-commit>=4.7.0
-python-dotenv>=1.2.4
+python-dotenv>=1.2.5
 ruff~=0.17
 mkdocs-material==9.8.3
 mkdocstrings[python]==1.0.8
