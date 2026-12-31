@@ -29,6 +29,7 @@ from docker2mqtt.helpers import clean_for_discovery
 from . import __version__
 from .const import (
     ANSI_ESCAPE,
+    BYTES_PER_UNIT,
     DESTROYED_CONTAINER_TTL_DEFAULT,
     DISCOVERY_DEFAULT,
     DOCKER_EVENTS_CMD,
@@ -51,6 +52,7 @@ from .const import (
     STATS_REGISTRATION_ENTRIES,
     WATCHED_EVENTS,
 )
+from .docker_api import get_io_bytes
 from .exceptions import (
     Docker2MqttConfigException,
     Docker2MqttConnectionException,
@@ -922,7 +924,14 @@ class Docker2Mqtt:
             )
 
         # Stats
-        for label, field, device_class, unit, icon in STATS_REGISTRATION_ENTRIES:
+        for (
+            label,
+            field,
+            device_class,
+            unit,
+            icon,
+            state_class,
+        ) in STATS_REGISTRATION_ENTRIES:
             registration_topic = self.homeassistant_discovery_sensor_topic.format(
                 INVALID_HA_TOPIC_CHARS.sub("_", f"{container}_{field}_stats")
             )
@@ -942,6 +951,7 @@ class Docker2Mqtt:
                     "payload_off": None,
                     "json_attributes_topic": None,
                     "device_class": device_class,
+                    "state_class": state_class,
                     "device": self._device_definition(container_entry),
                     "qos": self.cfg["mqtt_qos"],
                 }
@@ -1005,7 +1015,7 @@ class Docker2Mqtt:
         )
 
         # Stats
-        for _, field, _, _, _ in STATS_REGISTRATION_ENTRIES:
+        for _, field, *_ in STATS_REGISTRATION_ENTRIES:
             self._mqtt_send(
                 self.homeassistant_discovery_sensor_topic.format(
                     INVALID_HA_TOPIC_CHARS.sub("_", f"{container}_{field}_stats")
@@ -1090,56 +1100,18 @@ class Docker2Mqtt:
 
 
         """
-        used_symbol = ""
-        limit_symbol = ""
-        used = 0.0
-        limit = 0.0
-
         if matches is None:
             stats_logger.debug("%s: %s No matching regex, returning 0", stat, container)
-            used = 0
-            limit = 0
-            return used, limit
+            return 0.0, 0.0
 
-        stats_logger.debug(
-            "%s: %s Found matching regex, getting used symbol", stat, container
+        used, limit = (
+            float(matches.group(key))
+            * BYTES_PER_UNIT[matches.group(f"{key}_symbol")]
+            / 1_000_000
+            for key in ("used", "limit")
         )
-        used_symbol = matches.group("used_symbol")
-        stats_logger.debug("%s: %s Used Symbol %s", stat, container, used_symbol)
-        limit_symbol = matches.group("limit_symbol")
-        stats_logger.debug("%s: %s Limit Symbol %s", stat, container, limit_symbol)
-        used = float(matches.group("used"))
-        if used_symbol == "GiB":
-            used = used * 1024
-        if used_symbol == "KiB":
-            used = used / 1024
-        if used_symbol == "TB":
-            used = used * 1024 * 1024
-        if used_symbol == "GB":
-            used = used * 1024
-        if used_symbol == "kB":
-            used = used / 1024
-        if used_symbol == "B":
-            used = used / 1024 / 1024
-        if used_symbol == "B":
-            used = used / 1024 / 1024
-        stats_logger.debug("%s: %s Used %f Mb", stat, container, used)
-        limit = float(matches.group("limit"))
-        if limit_symbol == "GiB":
-            limit = limit * 1024
-        if limit_symbol == "KiB":
-            limit = limit / 1024
-        if limit_symbol == "GB":
-            limit = limit * 1024
-        if limit_symbol == "TB":
-            limit = limit * 1024 * 1024
-        if limit_symbol == "kB":
-            limit = limit / 1024
-        if limit_symbol == "B":
-            limit = limit / 1024 / 1024
-        stats_logger.debug("%s: %s Limit %f Mb", stat, container, limit)
         stats_logger.debug(
-            "%s: Stat for container %s is %f.1f MB from %f.1f MB",
+            "%s: Stat for container %s is %.1f MB from %.1f MB",
             stat,
             container,
             used,
@@ -1455,31 +1427,6 @@ class Docker2Mqtt:
                     netinput, netoutput = self._stat_to_value(
                         "NETIO", container, matches
                     )
-                    netinputrate = (
-                        max(
-                            0,
-                            (
-                                netinput
-                                - self.last_stat_containers[container].get(
-                                    "netinput", 0
-                                )
-                            ),
-                        )
-                        / delta_seconds
-                    )
-                    netoutputrate = (
-                        max(
-                            0,
-                            (
-                                netoutput
-                                - self.last_stat_containers[container].get(
-                                    "netoutput", 0
-                                )
-                            ),
-                        )
-                        / delta_seconds
-                    )
-
                     if stats_logger.isEnabledFor(logging.DEBUG):
                         stats_logger.debug(
                             'Getting BLOCKIO from "%s" with "%s"',
@@ -1490,30 +1437,24 @@ class Docker2Mqtt:
                     blockinput, blockoutput = self._stat_to_value(
                         "BLOCKIO", container, matches
                     )
-                    blockinputrate = (
-                        max(
-                            0,
-                            (
-                                blockinput
-                                - self.last_stat_containers[container].get(
-                                    "blockinput", 0
-                                )
-                            ),
-                        )
-                        / delta_seconds
+                    counters = {
+                        "netinput": netinput,
+                        "netoutput": netoutput,
+                        "blockinput": blockinput,
+                        "blockoutput": blockoutput,
+                    }
+                    # Prefer the exact values over the rounded ones of the cli
+                    io_bytes = get_io_bytes(container)
+                    if io_bytes is not None:
+                        counters = {k: v / 1_000_000 for k, v in io_bytes.items()}
+                    previous = cast(
+                        dict[str, float], self.last_stat_containers[container]
                     )
-                    blockoutputrate = (
-                        max(
-                            0,
-                            (
-                                blockoutput
-                                - self.last_stat_containers[container].get(
-                                    "blockoutput", 0
-                                )
-                            ),
-                        )
-                        / delta_seconds
-                    )
+                    rates = {
+                        # No rate without a previous value to compare to
+                        f"{k}rate": max(0, v - previous.get(k, v)) / delta_seconds
+                        for k, v in counters.items()
+                    }
 
                     container_stats = ContainerStats(
                         {
@@ -1524,14 +1465,14 @@ class Docker2Mqtt:
                             "memoryused": mem_mb_used,
                             "memorylimit": mem_mb_limit,
                             "netio": stat["NetIO"],
-                            "netinput": netinput,
-                            "netinputrate": netinputrate,
-                            "netoutput": netoutput,
-                            "netoutputrate": netoutputrate,
-                            "blockinput": blockinput,
-                            "blockinputrate": blockinputrate,
-                            "blockoutput": blockoutput,
-                            "blockoutputrate": blockoutputrate,
+                            "netinput": counters["netinput"],
+                            "netinputrate": rates["netinputrate"],
+                            "netoutput": counters["netoutput"],
+                            "netoutputrate": rates["netoutputrate"],
+                            "blockinput": counters["blockinput"],
+                            "blockinputrate": rates["blockinputrate"],
+                            "blockoutput": counters["blockoutput"],
+                            "blockoutputrate": rates["blockoutputrate"],
                         }
                     )
                     if stats_logger.isEnabledFor(logging.DEBUG):

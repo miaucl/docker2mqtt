@@ -54,22 +54,36 @@ DOCKER_INSPECT_HEALTH_CMD = [
     "--format",
     "{{if .State.Health}}{{.State.Health.Status}}{{end}}",
 ]
+DOCKER_SOCKET = "unix:///var/run/docker.sock"
+DOCKER_API_TIMEOUT = 2  # s
+BYTES_PER_UNIT = {
+    "B": 1,
+    "kB": 1000,
+    "KB": 1000,
+    "MB": 1000**2,
+    "GB": 1000**3,
+    "TB": 1000**4,
+    "KiB": 1024,
+    "MiB": 1024**2,
+    "GiB": 1024**3,
+    "TiB": 1024**4,
+}
 DOCKER_VERSION_CMD = ["docker", "--version"]
 INVALID_HA_TOPIC_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
 ANSI_ESCAPE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 # fmt: off
 STATS_REGISTRATION_ENTRIES = [
-    # label,field,device_class,unit,icon
-    ('CPU',                     'cpu',              None,           '%',    'mdi:chip'),
-    ('Memory',                  'memoryused',       'data_size',    'MB',   'mdi:memory'),
-    ('Network Input',           'netinput',         'data_size',    'MB',   'mdi:download-network'),
-    ('Network Output',          'netoutput',        'data_size',    'MB',   'mdi:upload-network'),
-    ('Network Input Rate',      'netinputrate',     'data_rate',    'MB/s', 'mdi:download-network-outline'),
-    ('Network Output Rate',     'netoutputrate',    'data_rate',    'MB/s', 'mdi:upload-network-outline'),
-    ('Block Input',             'blockinput',       'data_size',    'MB',   'mdi:database-arrow-up'),
-    ('Block Output',            'blockoutput',      'data_size',    'MB',   'mdi:database-arrow-down'),
-    ('Block Input Rate',        'blockinputrate',   'data_rate',    'MB/s', 'mdi:database-arrow-up-outline'),
-    ('Block Output Rate',       'blockoutputrate',  'data_rate',    'MB/s', 'mdi:database-arrow-down-outline'),
+    # label,field,device_class,unit,icon,state_class
+    ('CPU',                     'cpu',              None,           '%',    'mdi:chip', 'measurement'),
+    ('Memory',                  'memoryused',       'data_size',    'MB',   'mdi:memory', 'measurement'),
+    ('Network Input',           'netinput',         'data_size',    'MB',   'mdi:download-network', 'total_increasing'),
+    ('Network Output',          'netoutput',        'data_size',    'MB',   'mdi:upload-network', 'total_increasing'),
+    ('Network Input Rate',      'netinputrate',     'data_rate',    'MB/s', 'mdi:download-network-outline', 'measurement'),
+    ('Network Output Rate',     'netoutputrate',    'data_rate',    'MB/s', 'mdi:upload-network-outline', 'measurement'),
+    ('Block Input',             'blockinput',       'data_size',    'MB',   'mdi:database-arrow-up', 'total_increasing'),
+    ('Block Output',            'blockoutput',      'data_size',    'MB',   'mdi:database-arrow-down', 'total_increasing'),
+    ('Block Input Rate',        'blockinputrate',   'data_rate',    'MB/s', 'mdi:database-arrow-up-outline', 'measurement'),
+    ('Block Output Rate',       'blockoutputrate',  'data_rate',    'MB/s', 'mdi:database-arrow-down-outline', 'measurement'),
 ]
 # fmt: on
 # fmt: off
