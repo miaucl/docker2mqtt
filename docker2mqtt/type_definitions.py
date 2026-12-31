@@ -237,6 +237,8 @@ class ContainerEntry(TypedDict):
         The device the sensor is attributed to
     device_class
         The device class of the sensor
+    state_class
+        The state class of the sensor, required for long-term statistics
     state_topic
         The topic containing all information for the attributes of the sensor
     qos
@@ -257,5 +259,6 @@ class ContainerEntry(TypedDict):
     payload_off: str | None
     device: ContainerDeviceEntry
     device_class: str | None
+    state_class: NotRequired[str]
     json_attributes_topic: str | None
     qos: int
