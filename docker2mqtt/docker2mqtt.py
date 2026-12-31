@@ -50,6 +50,7 @@ from .const import (
     STALE_CLEANUP_DELAY,
     STATS_RECORD_SECONDS_DEFAULT,
     STATS_REGISTRATION_ENTRIES,
+    TEMPORARY_CONTAINER_NAME,
     WATCHED_EVENTS,
 )
 from .docker_api import get_io_bytes
@@ -893,6 +894,10 @@ class Docker2Mqtt:
                 )
             )
             events_topic = self.events_topic.format(container)
+            if field == "health" and "health" not in container_entry:
+                # Remove the entity of a former healthcheck
+                self._mqtt_send(registration_topic, "", retain=True)
+                continue
             registration_packet = ContainerEntry(
                 {
                     "name": label,
@@ -1063,6 +1068,8 @@ class Docker2Mqtt:
             Whether the container should be considered
 
         """
+        if TEMPORARY_CONTAINER_NAME.match(container):
+            return False
         if len(self.cfg["container_whitelist"]) > 0:
             for to_check in self.cfg["container_whitelist"]:
                 if self._match_container(container, to_check):
@@ -1194,11 +1201,12 @@ class Docker2Mqtt:
 
                 if events_logger.isEnabledFor(logging.DEBUG):
                     events_logger.debug("Sending mqtt payload")
-                self._mqtt_send(
-                    self.events_topic.format(container),
-                    json.dumps(self.known_event_containers[container]),
-                    retain=True,
-                )
+                if container in self.known_event_containers:
+                    self._mqtt_send(
+                        self.events_topic.format(container),
+                        json.dumps(self.known_event_containers[container]),
+                        retain=True,
+                    )
 
     def _process_action(self, action: str, container: str, event: Any) -> None:
         """Process an action of an event for a container.
@@ -1224,18 +1232,7 @@ class Docker2Mqtt:
                 del self.pending_destroy_operations[container]
 
             if self._filter_container(container):
-                containerEvent = ContainerEvent(
-                    {
-                        "name": container,
-                        "image": event.get("image", event.get("from", "unknown")),
-                        "status": "created",
-                        "state": "off",
-                    }
-                )
-                health = self._get_container_health(container)
-                if health is not None:
-                    containerEvent["health"] = health
-                self._register_container(containerEvent)
+                self._register_new_container(container, event)
 
         elif action == "destroy":
             # Add this container to pending_destroy_operations.
@@ -1259,10 +1256,16 @@ class Docker2Mqtt:
             if old_name.startswith("/"):
                 old_name = old_name[1:]
             events_logger.info("Container %s renamed to %s.", old_name, container)
+            # The new name is taken, a destroyed predecessor must not remove it
+            self.pending_destroy_operations.pop(container, None)
             if old_name not in self.known_event_containers:
-                events_logger.info(
-                    "Renamed container %s is unknown, skipping...", old_name
-                )
+                # Temporary names are not registered, so this is the first sight
+                if TEMPORARY_CONTAINER_NAME.match(old_name):
+                    self._register_new_container(container, event)
+                else:
+                    events_logger.info(
+                        "Renamed container %s is unknown, skipping...", old_name
+                    )
             else:
                 self._unregister_container(old_name)
                 if self._filter_container(container):
@@ -1305,6 +1308,31 @@ class Docker2Mqtt:
 
         else:
             events_logger.debug("Unknown event: %s", action)
+
+    def _register_new_container(self, container: str, event: Any) -> None:
+        """Register a container which is not running yet.
+
+        Parameters
+        ----------
+        container
+            The name of the container
+        event
+            The event which revealed the container
+
+        """
+        attributes = event.get("Actor", {}).get("Attributes", {})
+        containerEvent = ContainerEvent(
+            {
+                "name": container,
+                "image": attributes.get("image", event.get("from", "unknown")),
+                "status": "created",
+                "state": "off",
+            }
+        )
+        health = self._get_container_health(container)
+        if health is not None:
+            containerEvent["health"] = health
+        self._register_container(containerEvent)
 
     def _handle_stats_queue(self) -> None:
         """Check if any event is present in the queue and process it.

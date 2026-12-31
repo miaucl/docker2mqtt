@@ -52,7 +52,11 @@ DOCKER_INSPECT_HEALTH_CMD = [
     "docker",
     "inspect",
     "--format",
-    "{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+    # A container which has not been started yet has a healthcheck but no status
+    "{{if .State.Health}}{{.State.Health.Status}}"
+    "{{else}}{{with .Config.Healthcheck}}{{if .Test}}"
+    '{{if ne (index .Test 0) "NONE"}}starting{{end}}'
+    "{{end}}{{end}}{{end}}",
 ]
 DOCKER_SOCKET = "unix:///var/run/docker.sock"
 DOCKER_API_TIMEOUT = 2  # s
@@ -69,6 +73,8 @@ BYTES_PER_UNIT = {
     "TiB": 1024**4,
 }
 DOCKER_VERSION_CMD = ["docker", "--version"]
+# Compose creates the replacement of a container as `<short id>_<name>` and renames it
+TEMPORARY_CONTAINER_NAME = re.compile(r"^[0-9a-f]{12}_")
 INVALID_HA_TOPIC_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
 ANSI_ESCAPE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 # fmt: off
